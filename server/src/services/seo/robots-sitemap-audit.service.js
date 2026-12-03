@@ -1,12 +1,134 @@
 
-async function defaultFetchResource(url) {
-    return fetch(url, {
-        headers: {
-            'User-Agent': 'VisibilityIQ-SEO-Audit/1.0'
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(10000)
-    });
+import { load } from 'cheerio';
+import { validatePublicHttpUrl } from '../../utils/url-validation.js';
+
+const REQUEST_TIMEOUT_MS = 10000;
+const MAX_RESPONSE_SIZE = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const MAX_SITEMAP_REQUESTS = 10;
+const MAX_SITEMAP_DEPTH = 2;
+
+async function cancelResponse(response) {
+    try {
+        await response.body?.cancel();
+    } catch {
+        // The response is already being discarded.
+    }
+}
+
+async function readResponseText(response) {
+    const contentLength = Number(response.headers?.get?.('content-length'));
+
+    if (
+        Number.isFinite(contentLength) &&
+        contentLength > MAX_RESPONSE_SIZE
+    ) {
+        throw new Error('Resource response exceeds the 2 MB size limit.');
+    }
+
+    if (!response.body?.getReader) {
+        const content = await response.text();
+
+        if (Buffer.byteLength(content, 'utf8') > MAX_RESPONSE_SIZE) {
+            throw new Error('Resource response exceeds the 2 MB size limit.');
+        }
+
+        return content;
+    }
+
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalSize = 0;
+
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalSize += value.byteLength;
+
+            if (totalSize > MAX_RESPONSE_SIZE) {
+                await reader.cancel();
+                throw new Error('Resource response exceeds the 2 MB size limit.');
+            }
+
+            chunks.push(Buffer.from(value));
+        }
+    } finally {
+        reader.releaseLock();
+    }
+
+    return Buffer.concat(chunks).toString('utf8');
+}
+
+async function defaultFetchResource(inputUrl) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const initialHostname = new URL(inputUrl).hostname.toLowerCase();
+    let currentUrl = inputUrl;
+    let redirectCount = 0;
+
+    try {
+        while (true) {
+            const safeUrl = await validatePublicHttpUrl(currentUrl);
+            const response = await fetch(safeUrl, {
+                headers: {
+                    'User-Agent': 'VisibilityIQ-SEO-Audit/1.0'
+                },
+                redirect: 'manual',
+                signal: controller.signal
+            });
+
+            if ([301, 302, 303, 307, 308].includes(response.status)) {
+                const location = response.headers.get('location');
+                await cancelResponse(response);
+
+                if (!location) {
+                    throw new Error('Resource redirect has no destination.');
+                }
+
+                if (redirectCount >= MAX_REDIRECTS) {
+                    throw new Error('Maximum resource redirect limit exceeded.');
+                }
+
+                const nextUrl = new URL(location, safeUrl);
+
+                if (nextUrl.hostname.toLowerCase() !== initialHostname) {
+                    throw new Error('Cross-host resource redirects are not allowed.');
+                }
+
+                currentUrl = nextUrl.href;
+                redirectCount++;
+                continue;
+            }
+
+            let content;
+
+            try {
+                content = await readResponseText(response);
+            } catch (error) {
+                await cancelResponse(response);
+                throw error;
+            }
+
+            return {
+                status: response.status,
+                ok: response.ok,
+                text: async () => content
+            };
+        }
+    } catch (error) {
+        if (controller.signal.aborted) {
+            throw new Error(
+                `Resource request timed out after ${REQUEST_TIMEOUT_MS / 1000} seconds.`
+            );
+        }
+
+        throw error;
+    } finally {
+        clearTimeout(timeout);
+    }
 }
 
 function createResult({
@@ -96,40 +218,53 @@ function parseRobotsTxt(content) {
     };
 }
 
-function decodeXmlValue(value) {
-    return value
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'");
+function localName(element) {
+    return String(element?.name || element?.tagName || '')
+        .split(':')
+        .pop()
+        .toLowerCase();
 }
 
-function extractSitemapUrls(xml) {
-    const urls = [];
+function parseSitemapXml(xml) {
+    let $;
 
-    const regex = /<loc(?:\s[^>]*)?>([\s\S]*?)<\/loc>/gi;
-
-    let match;
-
-    while ((match = regex.exec(xml)) !== null) {
-        const value = decodeXmlValue(match[1].trim());
-
-        if (value) urls.push(value);
+    try {
+        $ = load(xml, { xmlMode: true });
+    } catch {
+        return null;
     }
 
-    return urls;
-}
+    const root = $.root().children().first().get(0);
+    const rootName = localName(root);
 
-function isValidSitemapXml(xml) {
-    return (
-        /<\s*(?:\w+:)?urlset(?:\s|>)/i.test(xml) ||
-        /<\s*(?:\w+:)?sitemapindex(?:\s|>)/i.test(xml)
+    if (rootName !== 'urlset' && rootName !== 'sitemapindex') {
+        return null;
+    }
+
+    const document = xml.replace(/<!--[\s\S]*?-->/g, '').trim();
+    const closingRoot = new RegExp(
+        `<\\s*\\/\\s*(?:[\\w.-]+:)?${rootName}\\s*>\\s*$`,
+        'i'
     );
-}
 
-function isSitemapIndex(xml) {
-    return /<\s*(?:\w+:)?sitemapindex(?:\s|>)/i.test(xml);
+    if (!closingRoot.test(document)) {
+        return null;
+    }
+
+    const entries = [];
+
+    $.root().find('*').each((_, element) => {
+        if (localName(element) === 'loc') {
+            const value = $(element).text().trim();
+
+            if (value) entries.push(value);
+        }
+    });
+
+    return {
+        type: rootName === 'sitemapindex' ? 'sitemap-index' : 'url-set',
+        entries
+    };
 }
 
 async function fetchText(url, fetchResource) {
@@ -139,10 +274,19 @@ async function fetchText(url, fetchResource) {
         throw new Error('Invalid HTTP response.');
     }
 
+    const content = await response.text();
+
+    if (
+        typeof content !== 'string' ||
+        Buffer.byteLength(content, 'utf8') > MAX_RESPONSE_SIZE
+    ) {
+        throw new Error('Resource response exceeds the 2 MB size limit.');
+    }
+
     return {
         status: response.status,
         ok: response.ok,
-        content: await response.text()
+        content
     };
 }
 
@@ -214,94 +358,213 @@ async function analyzeRobotsTxt(pageUrl, fetchResource) {
     };
 }
 
-async function analyzeSitemap(url, fetchResource) {
-    let response;
-
-    try {
-        response = await fetchText(url, fetchResource);
-    } catch (error) {
-        return createResult({
-            id: 'sitemap-availability',
-            title: 'Sitemap availability',
-            status: 'failed',
-            severity: 'medium',
-            message: 'The sitemap could not be retrieved.',
-            recommendation: 'Check that the sitemap URL is accessible.',
-            details: {
-                url,
-                error: error.message
-            }
-        });
-    }
-
-    if (!response.ok) {
-        return createResult({
-            id: 'sitemap-availability',
-            title: 'Sitemap availability',
-            status: 'failed',
-            severity: 'medium',
-            message: `The sitemap request returned HTTP ${response.status}.`,
-            recommendation: 'Verify the sitemap location and server response.',
-            details: {
-                url,
-                statusCode: response.status
-            }
-        });
-    }
-
-    const xml = response.content;
-
-    if (!isValidSitemapXml(xml)) {
-        return createResult({
-            id: 'sitemap-availability',
-            title: 'Sitemap availability',
-            status: 'failed',
-            severity: 'medium',
-            message: 'The retrieved document does not have a recognized XML sitemap root element.',
-            recommendation: 'Provide a valid XML sitemap using urlset or sitemapindex.',
-            details: {
-                url
-            }
-        });
-    }
-
-    const urls = extractSitemapUrls(xml);
-
-    const index = isSitemapIndex(xml);
-
-    const invalidUrls = urls.filter(value => {
-        try {
-            const parsed = new URL(value);
-
-            return !['http:', 'https:'].includes(parsed.protocol);
-        } catch {
-            return true;
-        }
-    });
-
+function skippedSitemapResult(url, reason) {
     return createResult({
         id: 'sitemap-availability',
         title: 'Sitemap availability',
-        status: invalidUrls.length > 0 ? 'warning' : 'passed',
-        severity: invalidUrls.length > 0 ? 'medium' : 'none',
-        message: index
-            ? `A sitemap index containing ${urls.length} sitemap reference(s) was found.`
-            : `A URL sitemap containing ${urls.length} URL(s) was found.`,
-        recommendation: invalidUrls.length > 0
-            ? 'Review invalid sitemap locations and ensure all entries use valid HTTP or HTTPS URLs.'
-            : 'Keep the sitemap updated with canonical, discoverable URLs.',
+        status: 'warning',
+        severity: 'low',
+        message: 'The sitemap was not checked because it is outside the safe audit limits.',
+        recommendation: 'Keep sitemap resources on the audited website and within the supported request limits.',
         details: {
             url,
-            type: index ? 'sitemap-index' : 'url-set',
-            totalEntries: urls.length,
-            invalidEntries: invalidUrls,
-            sampleEntries: urls.slice(0, 20)
+            availability: 'not-checked',
+            reason
         }
     });
 }
 
+async function validateSitemapResourceUrl(value, origin, validateUrl) {
+    let url;
+
+    try {
+        url = new URL(value);
+    } catch {
+        throw new Error('The sitemap URL is invalid.');
+    }
+
+    if (
+        !['http:', 'https:'].includes(url.protocol) ||
+        url.username ||
+        url.password
+    ) {
+        throw new Error('Only credential-free HTTP and HTTPS sitemap URLs are allowed.');
+    }
+
+    if (url.origin !== origin) {
+        throw new Error('Cross-origin sitemap resources are not checked.');
+    }
+
+    const validatedUrl = await validateUrl(url.href);
+    const safeUrl = validatedUrl instanceof URL
+        ? validatedUrl
+        : new URL(validatedUrl?.href || url.href);
+
+    if (safeUrl.origin !== origin) {
+        throw new Error('The validated sitemap URL changed origin.');
+    }
+
+    return safeUrl.href;
+}
+
+function isValidPageUrl(value) {
+    try {
+        const url = new URL(value);
+
+        return (
+            ['http:', 'https:'].includes(url.protocol) &&
+            !url.username &&
+            !url.password
+        );
+    } catch {
+        return false;
+    }
+}
+
+function isValidSitemapEntry(value) {
+    try {
+        const url = new URL(value);
+
+        return (
+            ['http:', 'https:'].includes(url.protocol) &&
+            !url.username &&
+            !url.password
+        );
+    } catch {
+        return false;
+    }
+}
+
+async function analyzeSitemap(url, context, depth = 0) {
+    if (depth > MAX_SITEMAP_DEPTH) {
+        return [skippedSitemapResult(url, 'Maximum sitemap recursion depth reached.')];
+    }
+
+    if (context.requestCount >= MAX_SITEMAP_REQUESTS) {
+        return [skippedSitemapResult(url, 'Maximum sitemap request count reached.')];
+    }
+
+    if (context.visited.has(url)) {
+        return [skippedSitemapResult(url, 'Sitemap was already inspected.')];
+    }
+
+    context.visited.add(url);
+    context.requestCount++;
+
+    let response;
+
+    try {
+        response = await fetchText(url, context.fetchResource);
+    } catch (error) {
+        return [createResult({
+            id: 'sitemap-availability',
+            title: 'Sitemap availability',
+            status: 'warning',
+            severity: 'medium',
+            message: 'The sitemap could not be retrieved or exceeded the supported response limits.',
+            recommendation: 'Check that the sitemap is available and does not exceed the 2 MB response limit.',
+            details: {
+                url,
+                availability: 'unavailable',
+                error: error.message
+            }
+        })];
+    }
+
+    if (!response.ok) {
+        return [createResult({
+            id: 'sitemap-availability',
+            title: 'Sitemap availability',
+            status: 'warning',
+            severity: response.status === 404 ? 'low' : 'medium',
+            message: `The sitemap request returned HTTP ${response.status}.`,
+            recommendation: 'Verify the sitemap location and server response.',
+            details: {
+                url,
+                availability: 'unavailable',
+                statusCode: response.status
+            }
+        })];
+    }
+
+    const sitemap = parseSitemapXml(response.content);
+
+    if (!sitemap) {
+        return [createResult({
+            id: 'sitemap-availability',
+            title: 'Sitemap availability',
+            status: 'failed',
+            severity: 'medium',
+            message: 'The retrieved document is not a recognized, parseable XML sitemap.',
+            recommendation: 'Provide a well-formed XML sitemap using urlset or sitemapindex.',
+            details: {
+                url,
+                availability: 'available-invalid'
+            }
+        })];
+    }
+
+    const invalidEntries = sitemap.type === 'url-set'
+        ? sitemap.entries.filter(value => !isValidSitemapEntry(value))
+        : [];
+
+    const result = createResult({
+        id: 'sitemap-availability',
+        title: 'Sitemap availability',
+        status: invalidEntries.length > 0 ? 'warning' : 'passed',
+        severity: invalidEntries.length > 0 ? 'medium' : 'none',
+        message: sitemap.type === 'sitemap-index'
+            ? `A sitemap index containing ${sitemap.entries.length} child sitemap reference(s) was found.`
+            : `A URL sitemap containing ${sitemap.entries.length} URL(s) was found.`,
+        recommendation: invalidEntries.length > 0
+            ? 'Review invalid sitemap entries and ensure page locations use valid HTTP or HTTPS URLs.'
+            : 'Keep the sitemap updated with canonical, discoverable URLs.',
+        details: {
+            url,
+            type: sitemap.type,
+            totalEntries: sitemap.entries.length,
+            invalidEntries,
+            sampleEntries: sitemap.entries.slice(0, 20)
+        }
+    });
+
+    if (sitemap.type !== 'sitemap-index') {
+        return [result];
+    }
+
+    const childResults = [];
+
+    for (const childUrl of sitemap.entries) {
+        if (context.requestCount >= MAX_SITEMAP_REQUESTS) {
+            childResults.push(
+                skippedSitemapResult(childUrl, 'Maximum sitemap request count reached.')
+            );
+            continue;
+        }
+
+        let safeChildUrl;
+
+        try {
+            safeChildUrl = await validateSitemapResourceUrl(
+                childUrl,
+                context.origin,
+                context.validateUrl
+            );
+        } catch (error) {
+            childResults.push(skippedSitemapResult(childUrl, error.message));
+            continue;
+        }
+
+        childResults.push(
+            ...await analyzeSitemap(safeChildUrl, context, depth + 1)
+        );
+    }
+
+    return [result, ...childResults];
+}
+
 export async function analyzeRobotsAndSitemap(pageUrl, options = {}) {
-    if (typeof pageUrl !== 'string') {
+    if (typeof pageUrl !== 'string' || !isValidPageUrl(pageUrl)) {
         throw new Error('A valid HTTP or HTTPS page URL is required.');
     }
 
@@ -309,38 +572,84 @@ export async function analyzeRobotsAndSitemap(pageUrl, options = {}) {
 
     try {
         parsedUrl = new URL(pageUrl);
-
-        if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-            throw new Error('Unsupported protocol.');
-        }
     } catch {
         throw new Error('A valid HTTP or HTTPS page URL is required.');
     }
 
     const fetchResource = options.fetchResource || defaultFetchResource;
+    const validateUrl = options.validateUrl || validatePublicHttpUrl;
 
     if (typeof fetchResource !== 'function') {
         throw new Error('A valid resource fetcher is required.');
     }
+
+    if (typeof validateUrl !== 'function') {
+        throw new Error('A valid URL validator is required.');
+    }
+
+    const validatedPageUrl = await validateUrl(parsedUrl.href);
+    parsedUrl = validatedPageUrl instanceof URL
+        ? validatedPageUrl
+        : new URL(validatedPageUrl?.href || parsedUrl.href);
 
     const robots = await analyzeRobotsTxt(
         parsedUrl.href,
         fetchResource
     );
 
-    // Use declared sitemap locations, or fall back to /sitemap.xml.
     const sitemapUrls = robots.sitemapUrls.length > 0
         ? robots.sitemapUrls
         : [new URL('/sitemap.xml', parsedUrl.origin).href];
+    const context = {
+        origin: parsedUrl.origin,
+        fetchResource,
+        validateUrl,
+        requestCount: 0,
+        visited: new Set()
+    };
+    const sitemapResults = [];
+    const uniqueSitemaps = [...new Set(sitemapUrls)];
 
-    // Limit discovery to ten sitemap resources.
-    const selectedSitemaps = [...new Set(sitemapUrls)].slice(0, 10);
+    for (const url of uniqueSitemaps.slice(0, MAX_SITEMAP_REQUESTS)) {
+        if (context.requestCount >= MAX_SITEMAP_REQUESTS) {
+            sitemapResults.push(
+                skippedSitemapResult(url, 'Maximum sitemap request count reached.')
+            );
+            continue;
+        }
 
-    const sitemapResults = await Promise.all(
-        selectedSitemaps.map(url =>
-            analyzeSitemap(url, fetchResource)
-        )
-    );
+        let safeUrl;
+
+        try {
+            safeUrl = await validateSitemapResourceUrl(
+                url,
+                context.origin,
+                validateUrl
+            );
+        } catch (error) {
+            sitemapResults.push(skippedSitemapResult(url, error.message));
+            continue;
+        }
+
+        sitemapResults.push(
+            ...await analyzeSitemap(safeUrl, context)
+        );
+    }
+
+    if (uniqueSitemaps.length > MAX_SITEMAP_REQUESTS) {
+        sitemapResults.push(createResult({
+            id: 'sitemap-coverage',
+            title: 'Sitemap coverage',
+            status: 'warning',
+            severity: 'low',
+            message: `${uniqueSitemaps.length - MAX_SITEMAP_REQUESTS} declared sitemap URL(s) were not checked because of the request limit.`,
+            recommendation: 'Reduce the number of sitemap declarations or review the first ten resources manually.',
+            details: {
+                notCheckedCount: uniqueSitemaps.length - MAX_SITEMAP_REQUESTS,
+                maximumRequests: MAX_SITEMAP_REQUESTS
+            }
+        }));
+    }
 
     const results = [
         robots.result,

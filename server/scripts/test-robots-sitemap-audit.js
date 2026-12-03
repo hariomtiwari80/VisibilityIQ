@@ -41,6 +41,16 @@ function createMockFetcher(resources) {
     };
 }
 
+async function validateTestUrl(value) {
+    const url = new URL(value);
+
+    if (['localhost', '127.0.0.1', '::1'].includes(url.hostname)) {
+        throw new Error('Private test URL blocked.');
+    }
+
+    return url;
+}
+
 function runTests() {
     return (async () => {
         console.log('\nVisibilityIQ Robots and Sitemap Tests\n');
@@ -57,6 +67,9 @@ function runTests() {
             User-agent: *
             Disallow: /admin/
             Allow: /public/
+
+            User-agent: Googlebot
+            Disallow: /private/
 
             Sitemap: https://example.com/sitemap.xml
         `;
@@ -85,7 +98,8 @@ function runTests() {
         });
 
         let results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results.length, 2);
@@ -95,6 +109,11 @@ function runTests() {
         assert.equal(
             results[0].details.groups[0].disallow[0],
             '/admin/'
+        );
+        assert.equal(results[0].details.userAgentGroups, 2);
+        assert.equal(
+            results[0].details.groups[1].userAgents[0],
+            'Googlebot'
         );
 
         assert.equal(
@@ -119,7 +138,8 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results[0].status, 'warning');
@@ -147,7 +167,8 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.ok(mock.requestedUrls.includes(sitemapUrl));
@@ -181,7 +202,8 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results[1].details.type, 'sitemap-index');
@@ -189,8 +211,53 @@ function runTests() {
 
         console.log('PASS: Sitemap index recognized.');
 
+        // Test 5: Recursively inspect child sitemaps within the depth limit.
+        console.log('\nTest 5: Recursive child sitemap inspection');
+
+        const childIndexUrl = 'https://example.com/sitemap-child-index.xml';
+        const leafSitemapUrl = 'https://example.com/sitemap-leaf.xml';
+        const recursiveIndex = `
+            <sitemapindex>
+                <sitemap><loc>${childIndexUrl}</loc></sitemap>
+            </sitemapindex>
+        `;
+        const nestedIndex = `
+            <sitemapindex>
+                <sitemap><loc>${leafSitemapUrl}</loc></sitemap>
+            </sitemapindex>
+        `;
+
+        mock = createMockFetcher({
+            [robotsUrl]: {
+                status: 200,
+                content: `Sitemap: ${sitemapUrl}`
+            },
+            [sitemapUrl]: {
+                status: 200,
+                content: recursiveIndex
+            },
+            [childIndexUrl]: {
+                status: 200,
+                content: nestedIndex
+            },
+            [leafSitemapUrl]: {
+                status: 200,
+                content: sitemapContent
+            }
+        });
+
+        results = await analyzeRobotsAndSitemap(pageUrl, {
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
+        });
+
+        assert.equal(results.length, 4);
+        assert.ok(mock.requestedUrls.includes(leafSitemapUrl));
+
+        console.log('PASS: Nested child sitemaps inspected.');
+
         // Test 5: Invalid XML structure.
-        console.log('\nTest 5: Invalid sitemap XML');
+        console.log('\nTest 6: Invalid sitemap XML');
 
         mock = createMockFetcher({
             [robotsUrl]: {
@@ -204,15 +271,16 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results[1].status, 'failed');
 
         console.log('PASS: Invalid sitemap structure detected.');
 
-        // Test 6: Invalid URL inside sitemap.
-        console.log('\nTest 6: Invalid sitemap entries');
+        // Test 7: Invalid URL inside sitemap.
+        console.log('\nTest 7: Invalid sitemap entries');
 
         const invalidEntrySitemap = `
             <urlset>
@@ -237,7 +305,8 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results[1].status, 'warning');
@@ -245,8 +314,8 @@ function runTests() {
 
         console.log('PASS: Invalid sitemap entries detected.');
 
-        // Test 7: Network failure.
-        console.log('\nTest 7: Robots network failure');
+        // Test 8: Network failure.
+        console.log('\nTest 8: Robots network failure');
 
         mock = createMockFetcher({
             [robotsUrl]: new Error('Connection refused'),
@@ -257,15 +326,60 @@ function runTests() {
         });
 
         results = await analyzeRobotsAndSitemap(pageUrl, {
-            fetchResource: mock.fetchResource
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
         });
 
         assert.equal(results[0].status, 'warning');
 
         console.log('PASS: Network failure handled.');
 
-        // Test 8: Invalid input.
-        console.log('\nTest 8: Invalid analyzer input');
+        // Test 9: Unsafe declared sitemap URLs are never fetched.
+        console.log('\nTest 9: Unsafe sitemap URL');
+
+        mock = createMockFetcher({
+            [robotsUrl]: {
+                status: 200,
+                content: 'Sitemap: http://127.0.0.1/private.xml'
+            }
+        });
+
+        results = await analyzeRobotsAndSitemap(pageUrl, {
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
+        });
+
+        assert.equal(mock.requestedUrls.length, 1);
+        assert.equal(results[1].details.availability, 'not-checked');
+
+        console.log('PASS: Unsafe sitemap URL was not fetched.');
+
+        // Test 10: Oversized responses are rejected.
+        console.log('\nTest 10: Oversized sitemap response');
+
+        mock = createMockFetcher({
+            [robotsUrl]: {
+                status: 200,
+                content: 'User-agent: *'
+            },
+            [sitemapUrl]: {
+                status: 200,
+                content: 'x'.repeat((2 * 1024 * 1024) + 1)
+            }
+        });
+
+        results = await analyzeRobotsAndSitemap(pageUrl, {
+            fetchResource: mock.fetchResource,
+            validateUrl: validateTestUrl
+        });
+
+        assert.equal(results[1].status, 'warning');
+        assert.match(results[1].details.error, /2 MB size limit/);
+
+        console.log('PASS: Oversized sitemap response rejected.');
+
+        // Test 11: Invalid input.
+        console.log('\nTest 11: Invalid analyzer input');
 
         await assert.rejects(
             () => analyzeRobotsAndSitemap('invalid-url'),

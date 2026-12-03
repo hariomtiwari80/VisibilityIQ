@@ -6,7 +6,8 @@ import { User } from "../models/user.model.js";
 const router=Router()
 
 router.get("/me",requireAuth,requireRole("admin"),async(req, res)=>{
-        const admin=await User.findById(req.user.id);
+        const admin=await User.findById(req.user.id)
+            .select('name email role isEmailVerified twoFactorEnabled createdAt updatedAt');
         if (!admin) {
             return res.status(404).json({
                 success: false,
