@@ -1,49 +1,47 @@
-import { verifyAccessToken } from "../utils/token.js"
-import {User} from "../models/user.model.js"
+import { User } from '../models/user.model.js';
+import { verifyAccessToken } from '../utils/token.js';
 
+export async function requireAuth(req, res, next) {
+    const authHeader = req.headers.authorization;
 
-export const requireAuth=async(req,res,next)=>{
-    const authHeader=req.headers.authorization
-    if(!authHeader || !authHeader.startsWith("Bearer ")){
+    if (!authHeader?.startsWith('Bearer ')) {
         return res.status(401).json({
-            success:false,
-            message:"You are not a auth user"
-        })
+            success: false,
+            message: 'Authentication is required.'
+        });
     }
 
-    const token=authHeader.split(" ")[1]
+    let payload;
 
-    try{
-        const payload=verifyAccessToken(token)
-        const user=await User.findById(payload.sub)
-        if(!user){
-            return res.status(401).json({
-                success:false,
-                message:"You are not a auth user"
-            })
-        }
-
-        if(user.tokenVersion!==payload.tokenVersion){
-            return res.status(401).json({
-                success:false,
-                message:"token invalidated"
-            })
-        }
-
-        req.user={
-            id:user._id,
-            email:user.email,
-            name:user.name,
-            role:user.role,
-            isEmailVerified:user.isEmailVerified
-        }
-
-        next()
-    } 
-    catch(error){
+    try {
+        payload = verifyAccessToken(authHeader.slice('Bearer '.length));
+    } catch {
         return res.status(401).json({
-            success:false,
-            message:"Invalid or expired token",
+            success: false,
+            message: 'Invalid or expired access token.'
         });
+    }
+
+    try {
+        const user = await User.findById(payload.sub);
+
+        if (!user || user.tokenVersion !== payload.tokenVersion) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid or expired access token.'
+            });
+        }
+
+        req.user = {
+            id: user._id,
+            name: user.name,
+            email: user.email,
+            role: user.role,
+            isEmailVerified: user.isEmailVerified
+        };
+
+        return next();
+    } catch (error) {
+        return next(error);
     }
 }

@@ -47,6 +47,7 @@ export const registerHandler=async(req,res)=>{
 
 
         const newUser=await User.create({
+            name,
             email:normalizedEmail,
             password:passwordHash,
             role:'user',
@@ -66,22 +67,33 @@ export const registerHandler=async(req,res)=>{
         const verifyUrl=`${process.env.CLIENT_URL}/auth/verify-email?token=${verifyToken}`
 
 
-        await sendEmail(
-            newUser.email,
-            "verify your email",
-            `
-                <p>Click below to verify your email.</p>
-                <a href="${verifyUrl}">
-                    Verify Email
-                </a>
-            `
-        )
+        try {
+            await sendEmail(
+                newUser.email,
+                "verify your email",
+                `
+                    <p>Click below to verify your email.</p>
+                    <a href="${verifyUrl}">
+                        Verify Email
+                    </a>
+                `
+            )
+        } catch (error) {
+            await User.deleteOne({ _id: newUser._id })
+            console.error(error)
+
+            return res.status(503).json({
+                success: false,
+                message: 'Verification email could not be sent. Check the SMTP configuration and try again.'
+            })
+        }
 
         return res.status(201).json({
             success:true,
             message:"User registered successfully. Please verify your email.",
             user:{
                 id:newUser._id,
+                name:newUser.name,
                 email:newUser.email,
                 role:newUser.role,
                 isEmailVerified:newUser.isEmailVerified,
@@ -235,6 +247,7 @@ export const loginHandler=async(req,res)=>{
             accessToken,
             user:{
                 id:user._id,
+                name:user.name,
                 email:user.email,
                 role:user.role,
                 isEmailVerified:user.isEmailVerified,
@@ -294,6 +307,7 @@ export const refreshHandler=async(req,res)=>{
             accessToken: newAccessToken,
             user:{
                 id:user._id,
+                name:user.name,
                 email:user.email,
                 role:user.role,
                 isEmailVerified:user.isEmailVerified,
@@ -492,6 +506,7 @@ export const googleAuthCallbackHandler=async(req,res)=>{
             const passwordHash=await hashPassword(randomPassword)
 
             user=await User.create({
+                name:payload.name || normalizedEmail.split('@')[0],
                 email:normalizedEmail,
                 password: passwordHash,
                 role:'user',
@@ -521,6 +536,7 @@ export const googleAuthCallbackHandler=async(req,res)=>{
             accessToken,
             user:{
                 id:user._id,
+                name:user.name,
                 email:user.email,
                 role:user.role,
                 isEmailVerified:user.isEmailVerified,
