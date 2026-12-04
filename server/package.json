@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
+    "seed:postman-user": "node scripts/seed-postman-user.js",
     "test": "node scripts/test-app-smoke.js && node scripts/test-auth-basics.js && node scripts/test-website-schema.js && node scripts/test-heading-audit.js && node scripts/test-image-audit.js && node scripts/test-link-audit.js && node scripts/test-metadata-audit.js && node scripts/test-mobile-audit.js && node scripts/test-social-audit.js && node scripts/test-robots-sitemap-audit.js && node scripts/test-seo-audit.js"
   },
   "keywords": [],

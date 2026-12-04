@@ -16,16 +16,8 @@ try {
     assert.equal(healthResponse.status, 200);
     assert.equal(health.status, 'ok');
 
-    const pageResponse = await fetch(baseUrl);
-    const page = await pageResponse.text();
-
-    assert.equal(pageResponse.status, 200);
-    assert.match(page, /VisibilityIQ/);
-
-    const scriptResponse = await fetch(`${baseUrl}/app.js`);
-    const clientScript = await scriptResponse.text();
-    assert.equal(scriptResponse.status, 200);
-    assert.match(clientScript, /run-audit/);
+    const rootResponse = await fetch(baseUrl);
+    assert.equal(rootResponse.status, 404);
 
     const protectedResponse = await fetch(`${baseUrl}/api/websites`);
     assert.equal(protectedResponse.status, 401);
@@ -43,7 +35,7 @@ try {
     );
     assert.equal(invalidRegistrationResponse.status, 400);
 
-    console.log('API and frontend smoke tests passed.');
+    console.log('API smoke tests passed.');
 } finally {
     await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());

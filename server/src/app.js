@@ -1,7 +1,5 @@
 import cookieParser from 'cookie-parser';
 import express from 'express';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import auditRouter from './routes/audit.route.js';
 import adminRouter from './routes/admin.route.js';
@@ -10,18 +8,12 @@ import userRouter from './routes/user.route.js';
 import websiteRouter from './routes/website.route.js';
 
 const app = express();
-const publicDirectory = fileURLToPath(new URL('../public/', import.meta.url));
 
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
-app.use(express.static(publicDirectory));
 
 app.get('/api/health', (req, res) => {
     res.status(200).json({ success: true, status: 'ok' });
-});
-
-app.get('/', (req, res) => {
-    res.sendFile(path.join(publicDirectory, 'index.html'));
 });
 
 app.use('/api/auth', authRouter);
